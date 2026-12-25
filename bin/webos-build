@@ -1,0 +1,274 @@
+#!/bin/bash
+# Packages the webOS TV app in the current folder: installs the dependencies, builds the app
+# if it has a build step, and creates the .ipk package with the app and its JS services.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: webos-build [options] [-- <ares-package arguments>]
+
+Packages the webOS TV app in the current folder into an .ipk file.
+
+Options:
+  --app <folder>           Folder with the appinfo.json of the app to package
+                           (default: dist for Enact apps, otherwise the first of dist,
+                           build, out, www and the current folder with an appinfo.json)
+  --service <folder>       Folder of a JS service with a services.json, can be repeated
+                           (default: all folders with a services.json)
+  --no-services            Don't add JS services to the package
+  --app-version <x.y.z>    Version of the package, instead of the one in appinfo.json
+  --exclude <pattern>      Leave out the matching files and folders of the app, for
+                           example "*.map", can be repeated
+  --output <folder>        Folder for the .ipk file (default: current folder)
+  --script <name>          Script in package.json that builds the app
+                           (default: pack-p for Enact apps, otherwise build, if it exists)
+  --skip-install           Don't install the dependencies
+  --skip-build             Don't install the dependencies and don't build the app
+  -h, --help               Show this help
+
+Without package.json, or without a build script, webos-build packages the files as they
+are. Arguments after -- go to ares-package, for example --no-minify.
+
+Examples:
+  webos-build
+  webos-build --app-version "1.0.$BUILD_NUMBER"
+  webos-build --script build:tv --output out
+  webos-build -- --no-minify
+USAGE
+}
+
+# Path relative to the project, for messages
+rel() { if [ "$1" = "$project" ]; then echo "."; else echo "${1#"$project/"}"; fi; }
+step() { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nError: %s\n' "$1" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; exit 1; }
+
+app=""
+services=()
+find_services=true
+app_version=""
+excludes=()
+output="."
+script=""
+install=true
+build=true
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --app) [ $# -gt 1 ] || fail "--app needs a folder"; app="$2"; shift ;;
+    --service) [ $# -gt 1 ] || fail "--service needs a folder"; services+=("$2"); find_services=false; shift ;;
+    --no-services) find_services=false ;;
+    --app-version) [ $# -gt 1 ] || fail "--app-version needs a version"; app_version="$2"; shift ;;
+    --exclude) [ $# -gt 1 ] || fail "--exclude needs a pattern"; excludes+=("$2"); shift ;;
+    --output) [ $# -gt 1 ] || fail "--output needs a folder"; output="$2"; shift ;;
+    --script) [ $# -gt 1 ] || fail "--script needs a name"; script="$2"; shift ;;
+    --skip-install) install=false ;;
+    --skip-build) install=false; build=false ;;
+    -h | --help) usage; exit 0 ;;
+    --) shift; break ;;
+    *) usage >&2; fail "Unknown option: $1" ;;
+  esac
+  shift
+done
+package_args=("$@")
+
+# webOS accepts three numbers without leading zeros
+if [ -n "$app_version" ] && ! [[ "$app_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  fail "Invalid version: $app_version" "webOS needs three numbers, for example 1.0.0 or 1.2.34."
+fi
+if [ -n "$script" ] && ! $build; then
+  fail "--script and --skip-build can't be used together"
+fi
+
+project="$PWD"
+mount_hint=("Run the command in the root folder of your webOS TV app, and mount it with"
+  "-v \"\$PWD:/home/mobiledevops/app\" if you use docker run.")
+
+# --- Check the project ------------------------------------------------------------------
+
+# Prints the value of a field of package.json, for example "scripts.build"
+package_field() {
+  node -e 'let v = require(process.argv[1]); for (const k of process.argv[2].split(".")) v = v?.[k]; if (v === undefined) process.exit(1); console.log(v)' \
+    "$project/package.json" "$1"
+}
+
+# Enact apps have an "enact" field or depend on @enact packages
+is_enact() {
+  node -e 'const p = require(process.argv[1]); const deps = Object.keys({ ...p.dependencies, ...p.devDependencies });
+    process.exit(p.enact || deps.some((d) => d.startsWith("@enact/")) ? 0 : 1)' "$project/package.json"
+}
+
+enact=false
+build_cmd=()
+if [ -f package.json ]; then
+  is_enact && enact=true
+  if $build; then
+    if [ -n "$script" ]; then
+      package_field "scripts.$script" > /dev/null || fail "package.json has no script \"$script\""
+    elif $enact && package_field "scripts.pack-p" > /dev/null; then
+      script="pack-p"
+    elif $enact; then
+      # The Enact CLI of the app, or the one of the image
+      if [ -x node_modules/.bin/enact ]; then build_cmd=(node_modules/.bin/enact pack -p)
+      else build_cmd=(enact pack -p); fi
+    elif package_field "scripts.build" > /dev/null; then
+      script="build"
+    fi
+  fi
+fi
+[ -n "$script" ] || [ ${#build_cmd[@]} -gt 0 ] || install=false
+
+if $enact && [ -z "$app" ] && [ ! -f appinfo.json ] && [ ! -f webos-meta/appinfo.json ]; then
+  fail "No appinfo.json in $project or $project/webos-meta" \
+    "Enact copies it into dist when it builds the app. Create it with" \
+    "ares-generate -t webappinfo -p \"id=com.example.myapp\" -p \"title=My App\" webos-meta" \
+    "and add the icon.png (80x80) and largeIcon.png (130x130) files that it names."
+fi
+
+# Lock files can be in a parent folder, if the project is part of a monorepo
+root="$project"
+while [ ! -f "$root/package-lock.json" ] && [ ! -f "$root/yarn.lock" ] && [ ! -f "$root/pnpm-lock.yaml" ]; do
+  if [ "$root" = "/" ]; then root="$project"; break; fi
+  root="$(dirname "$root")"
+done
+if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
+elif [ -f "$root/yarn.lock" ]; then pm="yarn"
+else pm="npm"; fi
+
+staging=""
+finish() {
+  local status=$?
+  [ -z "$staging" ] || rm -rf "$staging"
+  # The container runs as root. Give the created files to the owner of the project, so
+  # that they can be changed and deleted on a Linux host.
+  local owner
+  owner="$(stat -c %u:%g "$project")"
+  if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
+    find "$root" -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+# --- Build ------------------------------------------------------------------------------
+
+if $install; then
+  step "Installing dependencies with $pm"
+  cd "$root"
+  case "$pm" in
+    npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+    # CI=true: pnpm must not ask before it replaces node_modules
+    pnpm) CI=true pnpm install --frozen-lockfile ;;
+    yarn)
+      if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+      else yarn install --immutable; fi ;;
+  esac
+  cd "$project"
+fi
+
+if [ -n "$script" ]; then
+  step "Building the app with the script \"$script\""
+  "$pm" run "$script"
+elif [ ${#build_cmd[@]} -gt 0 ]; then
+  step "Building the Enact app with enact pack -p"
+  "${build_cmd[@]}"
+fi
+
+# --- Find the app and its services ------------------------------------------------------
+
+if [ -n "$app" ]; then
+  [ -f "$app/appinfo.json" ] || fail "No appinfo.json in $app"
+elif $enact; then
+  [ -f dist/appinfo.json ] || fail "No appinfo.json in $project/dist" \
+    "Build the Enact app first, without --skip-build, or set the folder with --app."
+  app="dist"
+else
+  for dir in dist build out www .; do
+    if [ -f "$dir/appinfo.json" ]; then app="$dir"; break; fi
+  done
+  if [ -z "$app" ]; then
+    mapfile -t found < <(find . -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o \
+      -name appinfo.json -type f -print 2> /dev/null | sort)
+    [ ${#found[@]} -gt 0 ] || fail "No appinfo.json in $project, dist, build, out or www" "${mount_hint[@]}" \
+      "Create a new app with: ares-generate -t basic -p \"id=com.example.myapp\" myapp"
+    [ ${#found[@]} -eq 1 ] || fail "Found more than one appinfo.json, set the app with --app:" "${found[@]}"
+    app="$(dirname "${found[0]}")"
+  fi
+fi
+app="$(realpath "$app")"
+
+# Folders of JS services. ares-package adds the ones in the app folder to the package by
+# itself, so they stay out of the copy of the app, see below. Copies of services in the
+# build output of the app are part of the app.
+mapfile -t found < <(find . -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o \
+  -name services.json -type f -print 2> /dev/null | sort)
+service_dirs=()
+for file in ${found[@]+"${found[@]}"}; do
+  dir="$(realpath "$(dirname "$file")")"
+  if [ "$dir" != "$app" ] && { [ "$app" = "$project" ] || [[ "$dir" != "$app/"* ]]; }; then
+    service_dirs+=("$dir")
+  fi
+done
+! $find_services || services=(${service_dirs[@]+"${service_dirs[@]}"})
+for i in "${!services[@]}"; do
+  [ -f "${services[$i]}/services.json" ] || fail "No services.json in ${services[$i]}"
+  services[i]="$(realpath "${services[$i]}")"
+done
+
+mkdir -p "$output"
+output="$(realpath "$output")"
+
+# Prints a field of a JSON file
+json_field() {
+  node -e 'const f = process.argv[1]; let j; try { j = JSON.parse(require("fs").readFileSync(f, "utf8")); }
+    catch (e) { console.error(f + " is not valid JSON: " + e.message); process.exit(2); }
+    if (typeof j[process.argv[2]] !== "string") process.exit(1); console.log(j[process.argv[2]])' "$1" "$2"
+}
+id="$(json_field "$app/appinfo.json" id)" || fail "$app/appinfo.json has no id"
+version="$(json_field "$app/appinfo.json" version)" || fail "$app/appinfo.json has no version"
+[ -z "$app_version" ] || version="$app_version"
+
+# --- Package ----------------------------------------------------------------------------
+
+# ares-package can't leave out files on Linux, so a copy of the app goes into the package.
+# The copy has no Git folder, no dependencies of a source folder, no .ipk files and no
+# folders of services and of the output.
+staging="$(mktemp -d)"
+tar_args=(--anchored --exclude=./.git)
+[ ! -f "$app/package.json" ] || tar_args+=(--exclude=./node_modules)
+for dir in "$output" ${services[@]+"${services[@]}"} ${service_dirs[@]+"${service_dirs[@]}"}; do
+  [[ "$dir" != "$app/"* ]] || tar_args+=("--exclude=./${dir#"$app/"}")
+done
+tar_args+=(--no-anchored "--exclude=*.ipk")
+for pattern in ${excludes[@]+"${excludes[@]}"}; do tar_args+=("--exclude=$pattern"); done
+mkdir "$staging/app"
+tar -C "$app" "${tar_args[@]}" -cf - . | tar -C "$staging/app" -xf -
+
+if [ -n "$app_version" ]; then
+  node -e 'const fs = require("fs"); const [f, v] = process.argv.slice(1); const a = JSON.parse(fs.readFileSync(f, "utf8"));
+    a.version = v; fs.writeFileSync(f, JSON.stringify(a, null, 2) + "\n")' "$staging/app/appinfo.json" "$app_version"
+fi
+
+dirs=("$staging/app")
+for i in "${!services[@]}"; do
+  service="$staging/service-$i"
+  mkdir "$service"
+  tar -C "${services[$i]}" --anchored --exclude=./.git -cf - . | tar -C "$service" -xf -
+  # The TV runs the service with its dependencies from the package
+  if [ ! -d "$service/node_modules" ] && [ -f "$service/package.json" ] \
+    && node -e 'process.exit(Object.keys(require(process.argv[1]).dependencies || {}).length ? 0 : 1)' "$service/package.json"; then
+    step "Installing the dependencies of the service $(rel "${services[$i]}")"
+    if [ -f "$service/package-lock.json" ]; then (cd "$service" && npm ci --omit=dev)
+    else (cd "$service" && npm install --omit=dev --no-package-lock); fi
+  fi
+  dirs+=("$service")
+done
+
+step "Packaging $id $version"
+printf 'App: %s\n' "$(rel "$app")"
+for service in ${services[@]+"${services[@]}"}; do printf 'Service: %s\n' "$(rel "$service")"; done
+ares-package "${dirs[@]}" --outdir "$output" ${package_args[@]+"${package_args[@]}"}
+
+file="$output/${id}_${version}_all.ipk"
+[ -f "$file" ] || fail "ares-package created no $file"
+
+step "Done"
+printf '%s (%s)\n' "$(rel "$file")" "$(du -h "$file" | cut -f1)"
