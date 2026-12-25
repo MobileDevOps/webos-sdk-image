@@ -32,4 +32,4 @@ Dependabot updates the Node.js base image and the GitHub Actions. Update the npm
 
 ## Release
 
-Maintainers push a Git tag with the webOS CLI version, for example `3.2.6`. The release workflow stops if the tag doesn't match the Dockerfile. It builds each architecture on its own runner and publishes the image for `linux/amd64` and `linux/arm64` with this tag and as `latest` to Docker Hub.
+Maintainers push a Git tag with the webOS CLI version, for example `3.2.6`. The release workflow stops if the tag doesn't match the Dockerfile or the tests fail. It builds each architecture on its own runner and publishes the image for `linux/amd64` and `linux/arm64` with this tag and as `latest` to Docker Hub.

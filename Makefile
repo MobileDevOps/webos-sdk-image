@@ -7,8 +7,8 @@ WEBOS_CLI_VERSION := $(shell awk -F'"' '/WEBOS_CLI_VERSION=/ { print $$2; exit }
 
 # The Git tag of a release has to be the webOS CLI version
 release-check:
-	@test "$(IMAGE_TAG)" = "$(WEBOS_CLI_VERSION)" || \
-		{ echo "The Git tag $(IMAGE_TAG) has to be the webOS CLI version $(WEBOS_CLI_VERSION)"; exit 1; }
+	@test "$$IMAGE_TAG" = "$(WEBOS_CLI_VERSION)" || \
+		{ echo "The Git tag $$IMAGE_TAG has to be the webOS CLI version $(WEBOS_CLI_VERSION)"; exit 1; }
 
 # The release workflow builds each architecture on its own runner, without emulation, and
 # pushes it by digest. release-manifest tags the combined image.

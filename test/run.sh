@@ -43,10 +43,14 @@ cd "$HOME/app"
 ares-generate -t basic -p "id=net.mobiledevops.sample" -p "version=1.0.0" -p "title=Sample" sample
 cd sample
 ares-generate -t js_service -s net.mobiledevops.sample.service service
+# The service needs a dependency in the package
+node -e 'const f = "service/package.json"; const p = require("./" + f); p.dependencies = { ms: "2.1.3" };
+  require("fs").writeFileSync(f, JSON.stringify(p, null, 2))'
+echo 'var   unminified =   1;' > app.js
 # Files of the project that don't belong into the package
 echo '{ "name": "sample", "private": true }' > package.json
-mkdir -p .git node_modules/dependency
-touch .git/HEAD node_modules/dependency/index.js
+mkdir -p .git .github node_modules/dependency
+touch .git/HEAD .github/ci.yaml .env node_modules/dependency/index.js
 # The created files have to belong to the owner of the project folder
 chown -R 1234:1234 .
 
@@ -67,7 +71,7 @@ app="/tmp/sample/data/usr/palm/applications/net.mobiledevops.sample"
 test -s "$app/index.html"
 test -s "$app/icon.png"
 grep '"id": "net.mobiledevops.sample"' "$app/appinfo.json"
-for path in .git node_modules service "$ipk"; do
+for path in .git .github .env node_modules service "$ipk"; do
   if [ -e "$app/$path" ]; then
     echo "The package contains $path" >&2
     exit 1
@@ -75,19 +79,25 @@ for path in .git node_modules service "$ipk"; do
 done
 test -s /tmp/sample/data/usr/palm/services/net.mobiledevops.sample.service/services.json
 test -s /tmp/sample/data/usr/palm/services/net.mobiledevops.sample.service/helloworld_service.js
+test -s /tmp/sample/data/usr/palm/services/net.mobiledevops.sample.service/node_modules/ms/package.json
+test ! -e service/node_modules
+# ares-package minifies the JavaScript files
+grep -q 'var unminified=1' "$app/app.js"
 grep -q '"net.mobiledevops.sample.service"' /tmp/sample/data/usr/palm/packages/net.mobiledevops.sample/packageinfo.json
 ares-package --info "$ipk"
 
 # Another version, output folder and excluded files, without the service
 touch debug.map
-webos-build --app-version 1.2.34 --output out --no-services --exclude "*.map"
+webos-build --app-version 1.2.34 --output out --no-services --exclude "*.map" -- --no-minify
 ipk="out/net.mobiledevops.sample_1.2.34_all.ipk"
 test -s "$ipk"
+test "$(stat -c %u:%g "$ipk")" = "1234:1234"
 grep '"version": "1.0.0"' appinfo.json
 unpack "$ipk" /tmp/version
 grep -x "Version: 1.2.34" /tmp/version/control/control
 app="/tmp/version/data/usr/palm/applications/net.mobiledevops.sample"
 grep '"version": "1.2.34"' "$app/appinfo.json"
+grep -q 'var   unminified =   1;' "$app/app.js"
 for path in debug.map out; do
   if [ -e "$app/$path" ]; then
     echo "The package contains $path" >&2
@@ -98,6 +108,14 @@ if [ -e /tmp/version/data/usr/palm/services ]; then
   echo "webos-build --no-services added the service" >&2
   exit 1
 fi
+
+# An output folder outside of the project, from a link to the project, with the service set
+ln -s "$HOME/app/sample" /tmp/sample-link
+cd /tmp/sample-link
+webos-build --output /tmp/outside --service service 2>&1 | tee /tmp/link.log
+grep -x 'App: .' /tmp/link.log
+grep -x 'Service: service' /tmp/link.log
+test "$(stat -c %u:%g /tmp/outside/net.mobiledevops.sample_1.0.0_all.ipk)" = "1234:1234"
 
 # --- An app with a build script, which creates the app in dist --------------------------
 
@@ -113,15 +131,53 @@ fs.cpSync("public", "dist", { recursive: true });
 fs.copyFileSync("src/main.js", "dist/main.js");
 fs.writeFileSync("dist/index.html", '<!doctype html><script src="main.js"></script>');
 BUILD
-echo '{ "name": "bundled", "private": true, "scripts": { "build": "node build.js" } }' > package.json
-npm install --package-lock-only
+echo '{ "name": "bundled", "private": true, "scripts": { "build": "node build.js", "build.tv": "node build.js" } }' > package.json
+pnpm install --lockfile-only
 webos-build 2>&1 | tee /tmp/bundled.log
-grep 'Installing dependencies with npm' /tmp/bundled.log
+grep 'Installing dependencies with pnpm in .' /tmp/bundled.log
 grep 'Building the app with the script "build"' /tmp/bundled.log
 grep -x 'App: dist' /tmp/bundled.log
 unpack net.mobiledevops.sample_1.0.0_all.ipk /tmp/bundled
 test -s /tmp/bundled/data/usr/palm/applications/net.mobiledevops.sample/main.js
 test ! -e /tmp/bundled/data/usr/palm/applications/net.mobiledevops.sample/build.js
+
+# Another script, and a package of the app that is already built
+webos-build --script build.tv 2>&1 | tee /tmp/bundled.log
+grep 'Building the app with the script "build.tv"' /tmp/bundled.log
+rm net.mobiledevops.sample_1.0.0_all.ipk
+webos-build --skip-build --app dist 2>&1 | tee /tmp/bundled.log
+if grep -q "Installing\|Building" /tmp/bundled.log; then
+  echo "webos-build --skip-build installed or built the app" >&2
+  exit 1
+fi
+test -s net.mobiledevops.sample_1.0.0_all.ipk
+
+# --- Apps in a workspace, and in a folder of a repository with its own lock file --------
+
+mkdir -p "$HOME/app/workspace"
+cd "$HOME/app/workspace"
+cp -r ../bundled tv
+rm -rf tv/dist tv/node_modules tv/pnpm-lock.yaml tv/*.ipk
+echo '{ "name": "workspace", "private": true, "workspaces": ["tv"] }' > package.json
+npm install --package-lock-only
+cd tv
+webos-build 2>&1 | tee /tmp/workspace.log
+grep "Installing dependencies with npm in $HOME/app/workspace$" /tmp/workspace.log
+test -L ../node_modules/bundled
+test -s net.mobiledevops.sample_1.0.0_all.ipk
+
+mkdir -p "$HOME/app/repository"
+cd "$HOME/app/repository"
+cp -r ../workspace/tv tv
+rm tv/*.ipk
+echo '{ "name": "tools", "private": true, "dependencies": { "ms": "2.1.3" } }' > package.json
+npm install --package-lock-only
+cd tv
+webos-build 2>&1 | tee /tmp/repository.log
+grep 'Installing dependencies with npm in .$' /tmp/repository.log
+test ! -e ../node_modules
+test ! -e package-lock.json
+test -s net.mobiledevops.sample_1.0.0_all.ipk
 
 # --- A new Enact app --------------------------------------------------------------------
 
@@ -164,11 +220,34 @@ if webos-build --app-version 1.0 > /tmp/wrong.log 2>&1; then
 fi
 grep "Invalid version: 1.0" /tmp/wrong.log
 
+if webos-build -- --pkgversion 2.0.0 > /tmp/wrong.log 2>&1; then
+  echo "webos-build passed --pkgversion to ares-package" >&2
+  exit 1
+fi
+grep "can't pass --pkgversion" /tmp/wrong.log
+
 # An icon that appinfo.json names but doesn't exist
 rm largeIcon.png
 if webos-build --no-services > /tmp/wrong.log 2>&1; then
   echo "webos-build accepted an app without its icon" >&2
   exit 1
 fi
-cat /tmp/wrong.log
+grep "does not exist <largeIcon.png>" /tmp/wrong.log
+
+mkdir -p /tmp/two/a /tmp/two/b
+cd /tmp/two
+echo '{}' > a/appinfo.json
+echo '{}' > b/appinfo.json
+if webos-build > /tmp/wrong.log 2>&1; then
+  echo "webos-build accepted two apps" >&2
+  exit 1
+fi
+grep "Found more than one appinfo.json" /tmp/wrong.log
+
+echo '{ "name": ' > package.json
+if webos-build > /tmp/wrong.log 2>&1; then
+  echo "webos-build accepted an invalid package.json" >&2
+  exit 1
+fi
+grep "package.json is not valid JSON" /tmp/wrong.log
 echo "Sample apps packaged successfully"

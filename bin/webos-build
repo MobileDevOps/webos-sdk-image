@@ -27,7 +27,8 @@ Options:
   -h, --help               Show this help
 
 Without package.json, or without a build script, webos-build packages the files as they
-are. Arguments after -- go to ares-package, for example --no-minify.
+are. It leaves out files that start with a dot, like .git and .env. Arguments after -- go
+to ares-package, for example --no-minify.
 
 Examples:
   webos-build
@@ -78,15 +79,30 @@ if [ -n "$script" ] && ! $build; then
   fail "--script and --skip-build can't be used together"
 fi
 
-project="$PWD"
+# -- with options that change the name or the kind of the package would break the check of
+# the .ipk file at the end
+for arg in ${package_args[@]+"${package_args[@]}"}; do
+  case "$arg" in
+    -o | --outdir* | -pi | --pkgid* | -pv | --pkgversion* | -pf | --pkginfofile* | -r | --rom | -i | --info* | -I | -c | --check)
+      fail "webos-build can't pass $arg to ares-package" "Use the options of webos-build, see webos-build --help." ;;
+  esac
+done
+
+# The physical path, so that it compares with the paths of realpath
+project="$(pwd -P)"
 mount_hint=("Run the command in the root folder of your webOS TV app, and mount it with"
   "-v \"\$PWD:/home/mobiledevops/app\" if you use docker run.")
 
 # --- Check the project ------------------------------------------------------------------
 
-# Prints the value of a field of package.json, for example "scripts.build"
-package_field() {
-  node -e 'let v = require(process.argv[1]); for (const k of process.argv[2].split(".")) v = v?.[k]; if (v === undefined) process.exit(1); console.log(v)' \
+for i in "${!services[@]}"; do
+  [ -f "${services[$i]}/services.json" ] || fail "No services.json in ${services[$i]}"
+  services[i]="$(realpath "${services[$i]}")"
+done
+
+# Succeeds if package.json has the script
+has_script() {
+  node -e 'process.exit(typeof require(process.argv[1]).scripts?.[process.argv[2]] === "string" ? 0 : 1)' \
     "$project/package.json" "$1"
 }
 
@@ -97,43 +113,60 @@ is_enact() {
 }
 
 enact=false
-build_cmd=()
+enact_pack=false
 if [ -f package.json ]; then
-  is_enact && enact=true
+  error="$(node -e 'JSON.parse(require("fs").readFileSync("package.json", "utf8"))' 2>&1)" \
+    || fail "package.json is not valid JSON" "$(echo "$error" | grep -m1 SyntaxError)"
+  if is_enact; then enact=true; fi
   if $build; then
     if [ -n "$script" ]; then
-      package_field "scripts.$script" > /dev/null || fail "package.json has no script \"$script\""
-    elif $enact && package_field "scripts.pack-p" > /dev/null; then
+      has_script "$script" || fail "package.json has no script \"$script\""
+    elif $enact && has_script pack-p; then
       script="pack-p"
     elif $enact; then
-      # The Enact CLI of the app, or the one of the image
-      if [ -x node_modules/.bin/enact ]; then build_cmd=(node_modules/.bin/enact pack -p)
-      else build_cmd=(enact pack -p); fi
-    elif package_field "scripts.build" > /dev/null; then
+      enact_pack=true
+    elif has_script build; then
       script="build"
     fi
   fi
+elif [ -n "$script" ]; then
+  fail "No package.json in $project for --script $script" "${mount_hint[@]}"
 fi
-[ -n "$script" ] || [ ${#build_cmd[@]} -gt 0 ] || install=false
+[ -n "$script" ] || $enact_pack || install=false
 
-if $enact && [ -z "$app" ] && [ ! -f appinfo.json ] && [ ! -f webos-meta/appinfo.json ]; then
+if $enact && $build && [ -z "$app" ] && [ ! -f appinfo.json ] && [ ! -f webos-meta/appinfo.json ]; then
   fail "No appinfo.json in $project or $project/webos-meta" \
     "Enact copies it into dist when it builds the app. Create it with" \
     "ares-generate -t webappinfo -p \"id=com.example.myapp\" -p \"title=My App\" webos-meta" \
     "and add the icon.png (80x80) and largeIcon.png (130x130) files that it names."
 fi
 
-# Lock files can be in a parent folder, if the project is part of a monorepo
+# Without a lock file, the project can be part of a workspace of npm, Yarn or pnpm. Then
+# the dependencies are installed in the root folder of the workspace.
+has_lock() { [ -f "$1/package-lock.json" ] || [ -f "$1/yarn.lock" ] || [ -f "$1/pnpm-lock.yaml" ]; }
 root="$project"
-while [ ! -f "$root/package-lock.json" ] && [ ! -f "$root/yarn.lock" ] && [ ! -f "$root/pnpm-lock.yaml" ]; do
-  if [ "$root" = "/" ]; then root="$project"; break; fi
-  root="$(dirname "$root")"
-done
+if ! has_lock "$project"; then
+  dir="$project"
+  while [ "$dir" != "/" ]; do
+    dir="$(dirname "$dir")"
+    if [ -f "$dir/pnpm-workspace.yaml" ] || { [ -f "$dir/package.json" ] \
+      && node -e 'process.exit(require(process.argv[1]).workspaces ? 0 : 1)' "$dir/package.json" 2> /dev/null; }; then
+      root="$dir"
+      break
+    fi
+  done
+fi
 if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
 elif [ -f "$root/yarn.lock" ]; then pm="yarn"
-else pm="npm"; fi
+elif [ -f "$root/package-lock.json" ]; then pm="npm"
+else
+  # The "packageManager" field, for example "pnpm@10.0.0"
+  pm="$(node -e 'try { console.log((require(process.argv[1]).packageManager || "").split("@")[0]) } catch {}' "$root/package.json")"
+  case "$pm" in pnpm | yarn) ;; *) pm="npm" ;; esac
+fi
 
 staging=""
+file=""
 finish() {
   local status=$?
   [ -z "$staging" ] || rm -rf "$staging"
@@ -143,6 +176,8 @@ finish() {
   owner="$(stat -c %u:%g "$project")"
   if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
     find "$root" -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+    # The output folder can be outside of the project
+    [ -z "$file" ] || [ ! -f "$file" ] || chown "$owner" "$file" 2> /dev/null || true
   fi
   exit "$status"
 }
@@ -151,14 +186,16 @@ trap finish EXIT
 # --- Build ------------------------------------------------------------------------------
 
 if $install; then
-  step "Installing dependencies with $pm"
+  step "Installing dependencies with $pm in $(rel "$root")"
   cd "$root"
   case "$pm" in
-    npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+    # Without a lock file, the build doesn't create one in the project
+    npm) if [ -f package-lock.json ]; then npm ci; else npm install --no-package-lock; fi ;;
     # CI=true: pnpm must not ask before it replaces node_modules
-    pnpm) CI=true pnpm install --frozen-lockfile ;;
+    pnpm) if [ -f pnpm-lock.yaml ]; then CI=true pnpm install --frozen-lockfile; else CI=true pnpm install; fi ;;
     yarn)
-      if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+      if [ ! -f yarn.lock ]; then yarn install
+      elif [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
       else yarn install --immutable; fi ;;
   esac
   cd "$project"
@@ -167,9 +204,15 @@ fi
 if [ -n "$script" ]; then
   step "Building the app with the script \"$script\""
   "$pm" run "$script"
-elif [ ${#build_cmd[@]} -gt 0 ]; then
-  step "Building the Enact app with enact pack -p"
-  "${build_cmd[@]}"
+elif $enact_pack; then
+  # The Enact CLI of the app, or the one of the image
+  if [ -x node_modules/.bin/enact ]; then
+    step "Building the Enact app with its Enact CLI"
+    node_modules/.bin/enact pack -p
+  else
+    step "Building the Enact app with enact pack -p"
+    enact pack -p
+  fi
 fi
 
 # --- Find the app and its services ------------------------------------------------------
@@ -208,10 +251,6 @@ for file in ${found[@]+"${found[@]}"}; do
   fi
 done
 ! $find_services || services=(${service_dirs[@]+"${service_dirs[@]}"})
-for i in "${!services[@]}"; do
-  [ -f "${services[$i]}/services.json" ] || fail "No services.json in ${services[$i]}"
-  services[i]="$(realpath "${services[$i]}")"
-done
 
 mkdir -p "$output"
 output="$(realpath "$output")"
@@ -229,10 +268,10 @@ version="$(json_field "$app/appinfo.json" version)" || fail "$app/appinfo.json h
 # --- Package ----------------------------------------------------------------------------
 
 # ares-package can't leave out files on Linux, so a copy of the app goes into the package.
-# The copy has no Git folder, no dependencies of a source folder, no .ipk files and no
-# folders of services and of the output.
+# The copy has no files and folders that start with a dot, like .git and .env, no
+# dependencies of a source folder, no .ipk files and no folders of services and of the output.
 staging="$(mktemp -d)"
-tar_args=(--anchored --exclude=./.git)
+tar_args=(--anchored "--exclude=./.*")
 [ ! -f "$app/package.json" ] || tar_args+=(--exclude=./node_modules)
 for dir in "$output" ${services[@]+"${services[@]}"} ${service_dirs[@]+"${service_dirs[@]}"}; do
   [[ "$dir" != "$app/"* ]] || tar_args+=("--exclude=./${dir#"$app/"}")
@@ -251,7 +290,7 @@ dirs=("$staging/app")
 for i in "${!services[@]}"; do
   service="$staging/service-$i"
   mkdir "$service"
-  tar -C "${services[$i]}" --anchored --exclude=./.git -cf - . | tar -C "$service" -xf -
+  tar -C "${services[$i]}" --anchored "--exclude=./.*" -cf - . | tar -C "$service" -xf -
   # The TV runs the service with its dependencies from the package
   if [ ! -d "$service/node_modules" ] && [ -f "$service/package.json" ] \
     && node -e 'process.exit(Object.keys(require(process.argv[1]).dependencies || {}).length ? 0 : 1)' "$service/package.json"; then

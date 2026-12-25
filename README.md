@@ -47,13 +47,13 @@ docker run --rm -v "$PWD:/home/mobiledevops/app" \
 
 `webos-build` runs all steps from the source code to the package:
 
-1. Installs the dependencies from your lock file with npm, Yarn or pnpm, if the app has a build step
+1. Installs the dependencies from your lock file with npm, Yarn or pnpm, if the app has a build step. Without a lock file in the app folder, it installs them in the root folder of the npm, Yarn or pnpm workspace that the app is part of.
 2. Builds the app: Enact apps with their `pack-p` script or `enact pack -p`, other apps with the `build` script of `package.json`. Apps without `package.json` or without a build script are packaged as they are.
 3. Finds the app: `dist` for Enact apps, otherwise the first of `dist`, `build`, `out`, `www` and the root folder that contains an `appinfo.json`
-4. Finds the JS services: all folders with a `services.json`
+4. Finds the JS services: all folders with a `services.json`, up to three levels below the current folder
 5. Creates the `.ipk` package with `ares-package` and lists it
 
-`webos-build` leaves out the `.git` folder, the `node_modules` folder of a source folder, `.ipk` files and the folders of the services and of the output. Add `"requiredACG": []` to your `appinfo.json` if your app doesn't call Luna APIs, LG's [ACG guide](https://webostv.developer.lge.com/develop/guides/acg-guide) explains why.
+`webos-build` leaves out the files and folders in the app folder that start with a dot, like `.git` and `.env`, the `node_modules` folder of a source folder, `.ipk` files and the folders of the services and of the output. Add `"requiredACG": []` to your `appinfo.json` if your app doesn't call Luna APIs, LG's [ACG guide](https://webostv.developer.lge.com/develop/guides/acg-guide) explains why.
 
 | Option | Description |
 |---|---|
@@ -66,7 +66,7 @@ docker run --rm -v "$PWD:/home/mobiledevops/app" \
 | `--script <name>` | Uses another script of your `package.json`, for example `build:tv` |
 | `--skip-install` | Doesn't install the dependencies |
 | `--skip-build` | Doesn't install the dependencies and doesn't build the app |
-| `-- <arguments>` | Passes all further arguments to `ares-package`, for example `-- --no-minify` |
+| `-- <arguments>` | Passes all further arguments to `ares-package`, for example `-- --no-minify`. Options that change the name of the package, like `--pkgversion`, aren't possible |
 
 `ares-package` minifies the JavaScript files of the app and the services. Add `-- --no-minify` if your build already does it.
 
